@@ -1,0 +1,1527 @@
+"""The whole-project map client on its rendered page, run over real map data in jsdom (not browser evidence)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import shutil
+
+import pytest
+
+from autoform_cli.ui import landing, project_map, render, site_files
+from autoform_cli.ui.graph_views import GraphView, ViewNode
+from tests.dom_fixture import run_dom
+from tests.explorer_fixture import build_site, run_book
+
+_EXAMPLE = Path(__file__).resolve().parents[2] / "skills/setup/assets/cabannes-thesis-project"
+
+# Mounts the map, then gives a walk `app`, `wait`, `$`, `$$`, `emit`, `assert`, `history`, `location` and `net`.
+_HARNESS = r"""
+const fs = require('fs'), path = require('path'), assert = require('assert');
+// Timers and animation frames wait for wait(), which runs them a round at a time in the order they were set, whatever
+// their delay; nothing cancels them. matchMedia asks for reduced motion, so the camera jumps instead of flying, and
+// performance.now() stays at 0, so a file that failed is never asked for again on its own.
+const frames = [];
+window.setTimeout = window.requestAnimationFrame = run => frames.push(run);
+window.performance.now = () => 0;
+window.matchMedia = () => ({matches: true});
+// Every element, the map's stage included, is 1200 by 800 pixels.
+window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 1200, 800);
+async function wait(rounds = 12) {
+  for (let round = 0; round < rounds; round++) {
+    await new Promise(resolve => setImmediate(resolve));
+    for (const run of frames.splice(0)) try { run(); } catch (error) { errors.push(String(error && error.stack || error)); }
+  }
+}
+const app = document.querySelector('[data-project-map]'), location = window.location;
+const $ = selector => app.querySelector(selector), $$ = (selector, root = app) => Array.from(root.querySelectorAll(selector));
+// The map's files: args.hold waits for net.release(name), args.fail fails once, and net.log lists every request.
+// Anything else, such as a result's page in the book, is missing.
+const data = new URL(app.dataset.map, location.href).href;
+const held = new Map(args.hold ? [[args.hold, []]] : []), failing = new Set(args.fail ? [args.fail] : []);
+const net = {log: [], release(name) { (held.get(name) || []).forEach(go => go()); held.delete(name); }};
+window.fetch = url => {
+  const href = String(url), inside = href.startsWith(data), name = inside ? href.slice(data.length) : href;
+  net.log.push(name);
+  if (failing.delete(name)) return window.Promise.reject(new window.TypeError('the network dropped ' + name));
+  // Answered in the page's realm, as a browser's fetch answers.
+  const file = path.join(args.map, name), answer = () => inside && fs.existsSync(file)
+    ? {ok: true, status: 200, json: () => window.Promise.resolve(window.JSON.parse(fs.readFileSync(file, 'utf8')))}
+    : {ok: false, status: 404};
+  return held.has(name) ? new window.Promise(resolve => held.get(name).push(() => resolve(answer()))) : window.Promise.resolve(answer());
+};
+// jsdom's Back and Forward take two timer hops to reach popstate. Here they take them at once, so they land before
+// the timers already waiting, such as a camera write.
+function traverse(go) {
+  const waiting = frames.splice(0);
+  let landed = false;
+  window.addEventListener('popstate', () => { landed = true; }, {once: true});
+  go();
+  for (let hop = 0; hop < 10 && !landed; hop++) frames.splice(0).forEach(run => run());
+  assert(landed, 'Back or Forward reached no popstate');
+  frames.unshift(...waiting);
+}
+const history = {back: () => traverse(() => window.history.back()), forward: () => traverse(() => window.history.forward()),
+  get length() { return window.history.length; }};
+// jsdom has no PointerEvent: a pointer event is a mouse event carrying the pointer's id and type.
+function emit(node, type, {pointerId, pointerType, ...init} = {}) {
+  const Kind = type === 'wheel' ? window.WheelEvent : type.startsWith('key') ? window.KeyboardEvent
+    : type === 'focus' || type === 'blur' ? window.FocusEvent : /^(click|mouse|pointer)/.test(type) ? window.MouseEvent : window.Event;
+  const event = new Kind(type, {bubbles: Kind !== window.FocusEvent, cancelable: true, ...init});
+  if (type.startsWith('pointer')) Object.assign(event, {pointerId, pointerType});
+  node.dispatchEvent(event);
+  return event;
+}
+// Type a query into the search box as a reader does; open() also takes the first hit with Enter.
+async function find(query) {
+  const search = $('.pm-search').querySelector('input');
+  search.value = query; emit(search, 'focus'); emit(search, 'input'); await wait(20); emit(search, 'input'); await wait(5);
+  return search;
+}
+async function open(query) { const search = await find(query); emit(search, 'keydown', {key: 'Enter'}); await wait(40); return search; }
+// A press and a release in place, which the map reads as a click.
+async function press(node, init = {}) {
+  emit(node, 'pointerdown', {button: 0, pointerId: 1, ...init}); emit(node, 'pointerup', {button: 0, pointerId: 1, ...init}); await wait(40);
+}
+eval(args.before);
+load(args.bundle);
+await wait(20);
+"""
+
+
+def _library(
+    tmp_path: Path, *, captions: dict[str, str] | None = None, tracks_lean: bool = True,
+    informal: tuple[tuple[str, str], ...] = (),
+) -> Path:
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False, "area": "Algebra"},
+        {"id": "Algebra/groups", "kind": "scope", "title": "Groups", "parent": "Algebra", "result": False, "navigation": "module"},
+        {"id": "Analysis", "kind": "scope", "title": "Analysis", "parent": "roadmap", "result": False, "area": "Analysis"},
+        {"id": "Analysis/series", "kind": "scope", "title": "Series", "parent": "Analysis", "result": False, "navigation": "module"},
+    ]
+    results = [
+        ("Algebra/groups/lagrange", "Algebra/groups", "Lagrange's theorem", "Subgroup.card_dvd", "fully_proved"),
+        ("Algebra/groups/cauchy", "Algebra/groups", "Cauchy's theorem", "exists_prime_orderOf", "can_prove"),
+        ("Analysis/series/abel", "Analysis/series", "Abel summation for $\\mathbb{R}$", "abel_summation", "planned"),
+    ]
+    for node_id, parent, title, lean, status in results:
+        records.append({"id": node_id, "kind": "node", "title": title, "parent": parent, "result": True, "status": status,
+                        "lean": lean, "summary": f"{title} holds.", "route": f"../roadmap/{parent}/index.html#{node_id.rsplit('/', 1)[1]}",
+                        "fully_proved": status == "fully_proved"})
+        if captions and node_id in captions:
+            records[-1]["caption"] = captions[node_id]
+    relations = [("Algebra/groups/cauchy", "Algebra/groups/lagrange", 1, 0), ("Analysis/series/abel", "Algebra/groups/lagrange", 0, 1)]
+    files = project_map.build_project_map(records, relations, tracks_lean=tracks_lean, informal=informal)
+    project_map.write_project_map(tmp_path / "map", files)
+    return tmp_path / "map"
+
+
+def _walk(tmp_path: Path, script: str, map_dir: Path | None = None, *,
+          hash: str = "", hold: str = "", fail: str = "", before: str = "") -> str:
+    """Run ``script`` on the rendered map page, opened at ``hash``, over the map at ``map_dir``.
+
+    ``hold`` names a data file held until the script calls ``net.release``, and ``fail`` one whose first request fails.
+    ``before`` runs ahead of the map's script.
+    """
+    assets = dict(render._map_assets("Library"))
+    bundle = tmp_path / "project-map.js"
+    bundle.write_text(assets[site_files.MAP_SCRIPT], encoding="utf-8")
+    args = {"bundle": str(bundle), "map": str(map_dir or _library(tmp_path)), "hold": hold, "fail": fail, "before": before}
+    url = "https://blueprint.example.invalid/" + site_files.MAP_PAGE + hash
+    return run_dom(_HARNESS + script, page=assets[site_files.MAP_PAGE], url=url, args=args)
+
+
+def test_overview_search_arrival_pivot_back_and_whole_project(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      // Opening shows every region, each with its title and size.
+      const labels = $$('.pm-part').map(node => node.getAttribute('aria-label'));
+      assert(labels.includes('Algebra, 2 results, 50% fully proved, 1 used elsewhere') && labels.includes('Analysis, 1 results, 0% fully proved'),
+        labels.join('; '));
+      // A Lean name reaches its theorem directly, with its statement and Lean name in the reading pane.
+      const search = await find('Subgroup.card_dvd');
+      assert.strictEqual($$('.pm-hit').length, 1);
+      emit(search, 'keydown', {key: 'Enter'}); await wait(40);
+      const reader = $('.pm-reader');
+      assert.strictEqual(reader.querySelector('h2').textContent, "Lagrange's theorem");
+      assert.strictEqual(reader.querySelector('.pm-lean').querySelector('code').textContent, 'Subgroup.card_dvd');
+      assert.strictEqual(location.hash, '#result=' + encodeURIComponent('Algebra/groups/lagrange'));
+      // It lists what uses it, inside and outside its part; the selection lights those links.
+      const usedBy = reader.querySelectorAll('.pm-list');
+      const names = $$('button', usedBy[usedBy.length - 1]).map(b => b.querySelector('span').textContent).sort();
+      assert.deepStrictEqual(names, ['Abel summation for ℝ', "Cauchy's theorem"]);
+      // Its card carries its title, and the link from Cauchy's theorem, inside the part, is highlighted.
+      assert($$('.pm-card').length >= 2, 'cards carry titles at this zoom');
+      assert($$('.pm-involved').length >= 1, 'selection highlights its links');
+      // Following one pivots the focus; Back restores the previous selection.
+      const cauchy = $$('button', usedBy[usedBy.length - 1]).find(b => b.textContent.includes('Cauchy'));
+      emit(cauchy, 'click'); await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Cauchy's theorem");
+      history.back(); await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
+      // The whole project is one action away, and the trail names where the theorem lives.
+      assert.deepStrictEqual($$('li', $('.pm-trail')).map(li => li.textContent), ['Library', 'Algebra', 'Groups', "Lagrange's theorem"]);
+      emit($$('button').find(b => b.textContent === 'Whole project'), 'click'); await wait(30);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Library');
+    """)
+
+
+def test_a_results_panel_lists_its_informal_links_after_the_counted_ones(tmp_path: Path) -> None:
+    """Abel summation informally uses Cauchy's theorem, in another region (#387)."""
+    library = _library(tmp_path, informal=(("Analysis/series/abel", "Algebra/groups/cauchy"),))
+    _walk(tmp_path, r"""
+      async function open(lean) {
+        const search = $('.pm-search').querySelector('input');
+        search.value = lean; emit(search, 'focus'); emit(search, 'input'); await wait(20);
+        emit(search, 'input'); await wait(5);
+        emit(search, 'keydown', {key: 'Enter'}); await wait(40);
+        return $('.pm-reader');
+      }
+      const heads = reader => $$('h3', reader).map(h => h.textContent);
+      const names = (reader, heading) => {
+        const list = $$('h3', reader).find(h => h.textContent.startsWith(heading)).nextElementSibling
+          .nextElementSibling;
+        return $$('.pm-list button', list)
+          .map(b => b.querySelector('span').textContent + '|' + b.querySelector('small').textContent);
+      };
+      let reader = await open('exists_prime_orderOf');
+      assert.deepStrictEqual(heads(reader), ['Uses (1)', 'Used by (0)', 'Informally used by (1)']);
+      // The other end lives in another region, and its row says where, with no "proof" mark.
+      assert.deepStrictEqual(names(reader, 'Informally used by'), ['Abel summation for ℝ|Series']);
+      // An informal list says, under its heading, that status does not count it.
+      const noted = (reader, heading) => {
+        const note = $$('h3', reader).find(h => h.textContent.startsWith(heading)).nextElementSibling;
+        return note.matches('p.pm-empty') && /\bstatus\b/i.test(note.textContent) && /\bnot\b/i.test(note.textContent);
+      };
+      assert(noted(reader, 'Informally used by'));
+      reader = await open('abel_summation');
+      assert.deepStrictEqual(heads(reader), ['Uses (1)', 'Used by (0)', 'Informally uses (1)']);
+      assert.deepStrictEqual(names(reader, 'Informally uses'), ["Cauchy's theorem|Groups"]);
+      assert(noted(reader, 'Informally uses'));
+      // A result with no informal link shows only the counted lists, as before.
+      reader = await open('Subgroup.card_dvd');
+      assert.deepStrictEqual(heads(reader), ['Uses (0)', 'Used by (2)']);
+    """, library)
+
+
+def test_zooming_into_a_region_opens_it_in_place(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      assert.strictEqual($$('.pm-result').length, 3, 'the opening shows every result');
+      assert.deepStrictEqual($$('li', $('.pm-trail')).map(li => li.textContent), ['Library']);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Library');
+      // Zoom towards Lagrange's theorem.
+      const canvas = $('.pm-stage').querySelector('svg'), card = $$('.pm-result')[0].querySelector('rect');
+      const x = +card.getAttribute('x') + card.getAttribute('width') / 2, y = +card.getAttribute('y') + card.getAttribute('height') / 2;
+      for (let i = 0; i < 3; i++) { emit(canvas, 'wheel', {deltaX: 0, deltaY: -320, ctrlKey: true, clientX: x, clientY: y}); await wait(4); }
+      await wait(20);
+      // The same page now reads Groups from inside: its results are cards with titles, and the trail says where we are.
+      assert.strictEqual(location.hash, '', 'zooming is not navigation');
+      assert($$('.pm-card').length >= 1, 'the result carries its title');
+      assert.deepStrictEqual($$('li', $('.pm-trail')).map(li => li.textContent), ['Library', 'Algebra', 'Groups']);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Groups');
+    """)
+
+
+def test_scrolling_pans_and_control_scrolling_zooms_with_focus_elsewhere(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const search = $('.pm-search').querySelector('input'), canvas = $('.pm-stage').querySelector('svg');
+      emit(search, 'focus');
+      const box = () => ['x', 'y', 'width'].map(name => +$$('.pm-part')[0].querySelector('rect').getAttribute(name));
+      const [x, y, w] = box();
+      emit(canvas, 'wheel', {deltaX: 41, deltaY: 29, clientX: x + 5, clientY: y + 5}); await wait(20);
+      const [x2, y2, w2] = box();
+      assert(Math.abs(x2 - (x - 41)) < 1 && Math.abs(y2 - (y - 29)) < 1 && Math.abs(w2 - w) < 0.01, [x, y, w, x2, y2, w2].join());
+      // A wheel that counts lines, not pixels, moves 25 pixels a line.
+      emit(canvas, 'wheel', {deltaX: 0, deltaY: 2, deltaMode: 1, clientX: x2, clientY: y2}); await wait(20);
+      assert(Math.abs(box()[1] - (y2 - 50)) < 1, box().join());
+      emit(canvas, 'wheel', {deltaX: 0, deltaY: -100, ctrlKey: true, clientX: x2 + w2 / 2, clientY: y2}); await wait(20);
+      assert(box()[2] > w2 * 1.1, 'a Control scroll zooms');
+      assert.strictEqual(location.hash, '', 'moving the map is not navigation');
+    """)
+
+
+def test_zooming_into_a_gap_lands_on_the_nearest_content(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg');
+      const box = id => ['x', 'y', 'width', 'height'].map(name => +$$('.pm-part').find(n => n.getAttribute('data-part') === id).querySelector('rect').getAttribute(name));
+      const a = box('Algebra'), b = box('Analysis');
+      // Halfway across the gap between the two regions, whichever way they sit.
+      const x = a[0] + a[2] < b[0] ? (a[0] + a[2] + b[0]) / 2 : a[0] + a[2] / 2;
+      const y = a[0] + a[2] < b[0] ? a[1] + a[3] / 2 : (a[1] + a[3] + b[1]) / 2;
+      for (let i = 0; i < 12; i++) { emit(canvas, 'wheel', {deltaX: 0, deltaY: -400, ctrlKey: true, clientX: x, clientY: y}); await wait(4); }
+      await wait(30);
+      assert($$('.pm-card').length >= 1, 'a drill ends on titled results, not between parts');
+      assert(!$('.pm-hint').textContent.includes('between'), $('.pm-hint').textContent);
+    """)
+
+
+def _wide(tmp_path: Path) -> Path:
+    """Thirty one-result topics beside a chapter twenty times their size: at the opening, each topic would be a sliver."""
+    wide = tmp_path / "wide"
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Big", "kind": "scope", "title": "Topics", "parent": "roadmap", "result": False},
+        {"id": "Huge", "kind": "scope", "title": "Main chapter", "parent": "roadmap", "result": False},
+    ]
+    for index in range(30):
+        records.append({"id": f"Big/t{index:02d}", "kind": "scope", "title": f"Topic {index:02d}", "parent": "Big", "result": False})
+        records.append({"id": f"Big/t{index:02d}/r", "kind": "node", "title": f"Result {index:02d}", "parent": f"Big/t{index:02d}",
+                        "result": True, "status": "planned"})
+    records += [{"id": f"Huge/r{index:03d}", "kind": "node", "title": f"Main {index:03d}", "parent": "Huge", "result": True,
+                 "status": "fully_proved"} for index in range(600)]
+    project_map.write_project_map(wide, project_map.build_project_map(records, []))
+    return wide
+
+
+def test_a_part_opens_at_the_scale_where_its_parts_can_be_named(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const big = () => $$('.pm-part').find(n => n.getAttribute('data-part') === 'Big');
+      const titles = () => $$('.pm-title').map(t => t.textContent);
+      // One named tile, not thirty nameless ones.
+      assert(big().getAttribute('class').includes('pm-tile'), big().getAttribute('class'));
+      assert(titles().includes('Topics'), titles().join('; '));
+      assert(!$$('.pm-part').some(n => (n.getAttribute('data-part') || '').startsWith('Big/')), 'no topic is drawn yet');
+      // The tile shows its topics faintly, where they will be, with no text but its own title.
+      assert.strictEqual($$('.pm-mini').length, 30);
+      assert(!$$('.pm-meta').some(t => t.textContent.includes('Topic')), 'no list of contents');
+      // Closer in, it opens, and its topics carry their names.
+      const r = big().querySelector('rect'), x = +r.getAttribute('x') + r.getAttribute('width') / 2, y = +r.getAttribute('y') + r.getAttribute('height') / 2;
+      // Four steps, each twice as close.
+      for (let i = 0; i < 4; i++) { emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: 0, deltaY: -Math.log(2) / 0.008, ctrlKey: true, clientX: x, clientY: y}); await wait(10); }
+      await wait(30);
+      assert(big().getAttribute('class').includes('pm-open'), big().getAttribute('class'));
+      assert(titles().filter(t => t.startsWith('Topic ')).length >= 4, titles().join('; '));
+    """, _wide(tmp_path))
+
+
+def test_an_empty_roadmap_says_so(tmp_path: Path) -> None:
+    empty = tmp_path / "empty"
+    project_map.write_project_map(empty, project_map.build_project_map(
+        [{"id": "roadmap", "kind": "scope", "title": "Fresh roadmap", "parent": None, "result": False}], []))
+    _walk(tmp_path, r"""
+      assert($('.pm-reader').querySelector('.pm-empty').textContent.includes('no results'));
+      assert.strictEqual($$('.pm-part').length, 0);
+    """, empty)
+
+
+def test_a_map_without_its_index_says_it_could_not_load(tmp_path: Path) -> None:
+    library = _library(tmp_path)
+    (library / "index.json").unlink()
+    _walk(tmp_path, r"""
+      assert($('.pm-reader').textContent.startsWith('The map could not load'), $('.pm-reader').textContent);
+      assert($('.pm-hint').textContent.startsWith('The map could not load') && $('.pm-hint').classList.contains('pm-hint-strong'));
+      assert.strictEqual($$('.pm-part').length, 0);
+      // Set up all the same, so a book shows this notice and not one of its own.
+      assert.strictEqual(app.dataset.pmReady, '1');
+    """, library)
+
+
+def test_without_search_json_the_map_still_draws_and_says_search_is_unavailable(tmp_path: Path) -> None:
+    library = _library(tmp_path)
+    (library / "search.json").unlink()
+    _walk(tmp_path, r"""
+      assert.strictEqual($$('.pm-result').length, 3, 'the regions come from index.json and their parts');
+      await find('lagrange');
+      assert.deepStrictEqual($$('.pm-hits li').map(li => li.textContent), ['Search is unavailable.']);
+    """, library)
+    # A result named by the address needs search.json to find its part: the map says something went wrong.
+    _walk(tmp_path, r"""
+      await wait(20);
+      assert($('.pm-hint').textContent.startsWith('Something went wrong'), $('.pm-hint').textContent);
+      assert($$('.pm-part').length > 0);
+      // The console has the cause.
+      assert.deepStrictEqual(errors.splice(0).map(error => error.split('\n')[0]), ['Error: HTTP 404 for search.json']);
+    """, library, hash="#result=" + "Algebra/groups/lagrange".replace("/", "%2F"))
+
+
+def test_on_a_phone_a_world_taller_than_the_stage_opens_at_full_width_from_the_top(tmp_path: Path) -> None:
+    regions = tmp_path / "regions"
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    for k in range(24):
+        records.append({"id": f"R{k}", "kind": "scope", "title": f"Region {k}", "parent": "roadmap", "result": False, "area": f"R{k}"})
+        records.append({"id": f"R{k}/t", "kind": "node", "title": f"Theorem {k}", "parent": f"R{k}", "result": True, "status": "planned"})
+    project_map.write_project_map(regions, project_map.build_project_map(records, []))
+    _walk(tmp_path, r"""
+      const boxes = () => $$('.pm-part').map(part => part.querySelector('rect')).map(rect => ['x', 'y', 'width', 'height'].map(name => +rect.getAttribute(name)));
+      const edges = () => { const all = boxes(); return {left: Math.min(...all.map(b => b[0])), right: Math.max(...all.map(b => b[0] + b[2])),
+        top: Math.min(...all.map(b => b[1])), bottom: Math.max(...all.map(b => b[1] + b[3]))}; };
+      // The regions fill the width, margins aside, start at the top and run on below the stage, which draws only some.
+      let at = edges();
+      assert(Math.abs(at.left - 20) < 1 && Math.abs(at.right - 370) < 1 && Math.abs(at.top - 20) < 1, JSON.stringify(at));
+      assert(at.bottom > 700 && $$('.pm-part').length < 24, JSON.stringify(at));
+      // The reader scrolls down to the rest.
+      const drawn = () => $$('.pm-part').map(part => part.getAttribute('data-part')), before = drawn();
+      emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: 0, deltaY: 200}); await wait(20);
+      assert(edges().top < 20 && drawn().some(id => !before.includes(id)), drawn().join());
+    """, regions, before="window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 390, 700);")
+
+
+def test_titles_with_tex_are_readable_on_the_map(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      await find('abel');
+      const hit = $$('.pm-hit')[0];
+      assert.strictEqual(hit.querySelector('.pm-hit-title').textContent, 'Abel summation for ℝ');
+    """)
+
+
+def test_beside_the_explorer_the_map_reads_formulas_with_the_explorers_reducer(tmp_path: Path) -> None:
+    # The explorer's bundle and the map's script both carry tex-plain.js. The book runs its bundle first, so the map's
+    # copy leaves the reducer already on window in place.
+    explorer = Path(render.__file__).with_name("assets") / "blueprint-explorer.min.js"
+    before = (f"load({json.dumps(str(explorer))}); const explorerMath = window.AutoformTexPlain.math;"
+              " window.AutoformTexPlain.math = tex => '<' + explorerMath(tex) + '>';")
+    _walk(tmp_path, r"""
+      await find('abel');
+      assert.strictEqual($$('.pm-hit')[0].querySelector('.pm-hit-title').textContent, 'Abel summation for <ℝ>');
+    """, before=before)
+
+
+def test_list_entries_with_formulas_go_to_the_sites_mathjax_a_list_at_a_time(tmp_path: Path) -> None:
+    library = tmp_path / "lists"
+    project_map.write_project_map(library, project_map.build_project_map([
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False, "area": "Algebra"},
+        {"id": "Analysis", "kind": "scope", "title": "Analysis", "parent": "roadmap", "result": False, "area": "Analysis"},
+        {"id": "Algebra/lagrange", "kind": "node", "title": "Lagrange's theorem", "parent": "Algebra", "result": True,
+         "status": "planned", "lean": "Subgroup.card_dvd"},
+        {"id": "Analysis/abel", "kind": "node", "title": r"Abel summation for $\mathbb{R}$", "parent": "Analysis",
+         "result": True, "status": "planned"},
+    ], [("Algebra/lagrange", "Analysis/abel", 1, 0)]))
+    _walk(tmp_path, r"""
+      const asked = [], R = ['\\(\\mathbb{R}\\)'];
+      window.AutoformMath = {refresh: root => { asked.push(root); return Promise.resolve(true); }};
+      const formulas = node => $$('.arithmatex', node).map(span => span.textContent);
+      // Picked, Analysis lists the result it exports most, and MathJax gets that list.
+      const rect = $$('.pm-part').find(node => node.getAttribute('data-part') === 'Analysis').querySelector('rect');
+      await press(rect);
+      const most = $('.pm-reader').querySelector('.pm-more .pm-list');
+      assert.deepStrictEqual(formulas(most), R);
+      assert(asked.includes(most), 'the Most-used list goes to MathJax');
+      // So do the search hits, as one list.
+      const search = $('.pm-search').querySelector('input');
+      await find('abel');
+      assert.deepStrictEqual(formulas($('.pm-hits')), R);
+      assert(asked.includes($('.pm-hits')) && !asked.some(root => root.closest && root.closest('.pm-hit')), 'one pass for the hits');
+      // And so does the list of what Lagrange's theorem uses.
+      search.value = 'Subgroup.card_dvd'; emit(search, 'input'); await wait(5);
+      emit(search, 'keydown', {key: 'Enter'}); await wait(40);
+      const uses = $('.pm-reader').querySelector('.pm-list');
+      assert.deepStrictEqual(formulas(uses), R);
+      assert(asked.some(root => root.contains(uses)), 'the Uses list goes to MathJax');
+    """, library)
+
+
+def test_escaped_braces_and_norm_bars_stay_in_titles(tmp_path: Path) -> None:
+    braces = tmp_path / "braces"
+    project_map.write_project_map(braces, project_map.build_project_map([
+        {"id": "roadmap", "kind": "scope", "title": "Notes", "parent": None, "result": False},
+        {"id": "set", "kind": "node", "title": r"Braces of $\{$not, and, or$\}$", "parent": "roadmap", "result": True,
+         "status": "planned"},
+        {"id": "union", "kind": "node", "title": r"Braces of Γ ∪ $\{\gamma\}$", "parent": "roadmap", "result": True,
+         "status": "planned"},
+        {"id": "norm", "kind": "node", "title": r"Braces of $\|x\| = \lVert{x}\rVert$", "parent": "roadmap", "result": True,
+         "status": "planned"},
+    ], []))
+    _walk(tmp_path, r"""
+      await find('braces');
+      assert.deepStrictEqual($$('.pm-hit-title').map(title => title.textContent).sort(),
+        ['Braces of {not, and, or}', 'Braces of Γ ∪ {γ}', 'Braces of ‖x‖ = ‖x‖']);
+    """, braces)
+
+
+def test_escaped_titles_read_as_their_pages_show_them_on_cards_and_in_search(tmp_path: Path) -> None:
+    """Issue #727: cards and search hits showed `foo\\_bar` where the page's heading reads `foo_bar`. The records come
+    from records_from_view, as render builds them, so each changed title reaches the map with its backslashes, backticks
+    and dollars escaped, and the map's own reading gives the heading's text back: no code, formula or emphasis appears
+    that the heading doesn't show. A title with a formula reaches it as written."""
+    titles = {"a": r"Escape foo\_bar", "b": r"Escape \*bold\*", "c": r"Escape \#1", "d": r"Escape a\\b", "e": r"Escape \$a\$",
+              "f": r"Escape cost \$5 for $x$", "g": r"Escape \`x\` beside \$y\$ and \*z\*", "h": r"Escape a\\b \* c \$"}
+    nodes = (ViewNode("roadmap", "Notes", "scope", (), (("planned", 1),)),
+             *(ViewNode(key, title, "node", (), (("planned", 1),), status_key="planned") for key, title in titles.items()))
+    metadata = {key: {"parent": "roadmap", "result": True} for key in titles}
+    escapes = tmp_path / "escapes"
+    project_map.write_project_map(escapes, project_map.build_project_map(*project_map.records_from_view(GraphView("full", "Notes", nodes, ()), metadata)))
+    shown = sorted(["Escape foo_bar", "Escape *bold*", "Escape #1", "Escape a\\b", "Escape $a$", "Escape cost $5 for x",
+                    "Escape `x` beside $y$ and *z*", "Escape a\\b * c $"])
+    _walk(tmp_path, "const shown = " + json.dumps(shown) + ";" + r"""
+      assert.deepStrictEqual($$('.pm-result').map(card => card.querySelector('title').textContent).sort(), shown);
+      await find('escape');
+      assert.deepStrictEqual($$('.pm-hit-title').map(title => title.textContent).sort(), shown);
+    """, escapes)
+
+
+def test_a_part_as_wide_as_the_stage_is_marked_stage_wide(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg'), stageWidth = $('.pm-stage').getBoundingClientRect().width;
+      const spans = node => { const r = node.querySelector('rect'); return +r.getAttribute('x') <= 0 && +r.getAttribute('x') + +r.getAttribute('width') >= stageWidth; };
+      const wide = node => node.getAttribute('class').includes('pm-stage-wide');
+      assert.strictEqual($$('.pm-part').filter(wide).length, 0, 'the whole project draws no part across the stage');
+      for (let i = 0; i < 4; i++) { emit(canvas, 'keydown', {key: '+'}); await wait(10); }
+      const parts = $$('.pm-part');
+      assert(parts.some(spans), 'zoomed in, a part spans the stage');
+      assert.deepStrictEqual(parts.map(wide), parts.map(spans));
+    """)
+
+
+def test_a_parts_share_fully_proved_rounds_as_the_home_page_and_the_book_round_it(tmp_path: Path) -> None:
+    """Each region holds DONE fully proved results of TOTAL: none and all, the clamps that keep 0 and 100 for exactly
+    none and all, and halves that round to the even neighbour, as render's figure and the book's rows round them (#856)."""
+    shares = [(0, 3), (3, 3), (1, 201), (200, 201), (1, 8), (3, 8), (5, 8), (7, 8), (1, 40), (2, 3)]
+    records: list[dict[str, object]] = [{"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False}]
+    for n, (done, total) in enumerate(shares):
+        records.append({"id": f"R{n}", "kind": "scope", "title": f"Case {n}", "parent": "roadmap", "result": False})
+        records += [{"id": f"R{n}/r{k}", "kind": "node", "title": f"Result {n}.{k}", "parent": f"R{n}", "result": True,
+                     "status": "fully_proved" if k < done else "planned", "fully_proved": k < done} for k in range(total)]
+    project_map.write_project_map(tmp_path / "shares", project_map.build_project_map(records, []))
+    out = _walk(tmp_path, r"""
+      console.log(JSON.stringify($$('.pm-part[data-part^="R"]').map(part => [part.dataset.part, part.getAttribute('aria-label')])));
+    """, tmp_path / "shares")
+    labels = dict(json.loads(out.splitlines()[0]))
+    for n, (done, total) in enumerate(shares):
+        assert f", {landing._completion_percentage(done, total)}% fully proved" in labels[f"R{n}"], (done, total, labels[f"R{n}"])
+
+
+@pytest.mark.parametrize("tracks_lean", [True, False])
+def test_a_project_that_tracks_no_lean_shows_no_progress(tmp_path: Path, tracks_lean: bool) -> None:
+    # Two results with a kind and one without; the library holds a finished, a ready and a planned result.
+    captions = {"Algebra/groups/lagrange": "Theorem", "Algebra/groups/cauchy": "Lemma"}
+    _walk(tmp_path, f"const tracked = {str(tracks_lean).lower()};" + r"""
+      // Cards are tinted by their status and named with it; or all alike, and named with their kind if they have one.
+      const labels = $$('.pm-result').map(node => node.getAttribute('aria-label')).sort();
+      assert.deepStrictEqual(labels, tracked
+        ? ['Abel summation for ℝ, planned', "Cauchy's theorem, ready to prove", "Lagrange's theorem, fully proved"]
+        : ['Abel summation for ℝ', "Cauchy's theorem, Lemma", "Lagrange's theorem, Theorem"]);
+      const tinted = $$('.pm-done, .pm-progress, .pm-tile-done, .pm-tile-progress, .pm-mini-done, .pm-mini-progress, .pm-backdrop-done, .pm-backdrop-progress');
+      assert.strictEqual(tinted.length > 0, tracked, tinted.map(node => node.getAttribute('class')).join('; '));
+      // The outline's finished count, bar and legend, and the reading pane's bar.
+      assert.deepStrictEqual($$('.pm-stat').map(stat => stat.querySelector('span').textContent),
+        tracked ? ['results', 'sections', 'finished'] : ['results', 'sections']);
+      assert.strictEqual($$('.pm-legend').length, tracked ? 1 : 0);
+      assert.strictEqual($('.pm-reader').querySelectorAll('.pm-bar').length, tracked ? 1 : 0);
+      assert.strictEqual($$('.pm-bar').length, tracked ? 2 : 0);
+      // How much of the project is fully proved, as the home page counts it, with the counts on hover, and how much of
+      // each part, in its hover text and its name (#856).
+      const share = $('.pm-reader').querySelector('.pm-share');
+      assert.deepStrictEqual(share && [share.parentNode.textContent, share.title],
+        tracked ? ['3 results in 2 sections. 33% fully proved.', '1 of 3 results fully proved'] : null);
+      const algebra = $('.pm-part[data-part="Algebra"]');
+      assert.strictEqual(algebra.querySelector('title').textContent, tracked ? 'Algebra · 50% fully proved (1 of 2 results)' : 'Algebra');
+      assert.strictEqual(algebra.getAttribute('aria-label'), tracked ? 'Algebra, 2 results, 50% fully proved, 1 used elsewhere'
+        : 'Algebra, 2 results, 1 used elsewhere');
+      // The search box offers Lean names only where the project tracks them, and so does a search that finds nothing.
+      const search = $('.pm-search').querySelector('input');
+      const offer = tracked ? 'Search theorems by name or Lean name' : 'Search theorems by name';
+      assert.deepStrictEqual([search.placeholder, search.getAttribute('aria-label')], [offer, offer]);
+      await find('zzz');
+      assert.strictEqual($('.pm-hits').textContent, tracked ? 'No theorem or Lean name matches.' : 'No theorem matches.');
+      // A selected result's chip says its status; with nothing to say, there is no chip.
+      search.value = 'Subgroup.card_dvd'; emit(search, 'input'); await wait(5);
+      emit(search, 'keydown', {key: 'Enter'}); await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
+      assert.deepStrictEqual($$('.pm-chip', $('.pm-reader')).map(chip => chip.textContent), tracked ? ['fully proved'] : []);
+      // The header bands draw bars, and a card's line names an unfinished status; or no bars, and the line names only
+      // the result's kind.
+      assert.strictEqual($$('.pm-seg').length > 0, tracked);
+      const lines = $$('.pm-card-meta').map(node => node.textContent);
+      assert(lines.length, 'a card line is drawn');
+      assert(tracked ? lines.some(line => /ready to prove|planned/.test(line)) : lines.every(line => /^(Theorem|Lemma)( · |$)/.test(line)),
+        lines.join('; '));
+      // A finished card's fill says so, and its line names no status.
+      const finished = $$('.pm-card-meta').find(node => node.dataset.key === 'cm:Algebra/groups/lagrange');
+      assert(finished, lines.join('; '));
+      assert(finished.textContent.startsWith(tracked ? 'used ' : 'Theorem · used '), finished.textContent);
+      if (!tracked) {
+        // No status words in the map's labels.
+        const said = $$('text').map(node => node.textContent).filter(text => /fully proved|ready to prove|planned|finished/.test(text));
+        assert.deepStrictEqual(said, []);
+      }
+      // Lagrange's local graph names its cards as the map does.
+      const rect = $('.pm-result[data-result="Algebra/groups/lagrange"]').querySelector('rect');
+      await press(rect);
+      assert(!$('.pm-local').hidden);
+      assert.deepStrictEqual($$('.pm-result').map(node => node.getAttribute('aria-label')).sort(), labels);
+    """, _library(tmp_path, captions=captions, tracks_lean=tracks_lean))
+
+
+def test_search_finds_results_in_a_flat_roadmap(tmp_path: Path) -> None:
+    # Results straight under the root live in a generated part whose id they don't extend.
+    flat = tmp_path / "flat"
+    project_map.write_project_map(flat, project_map.build_project_map([
+        {"id": "roadmap", "kind": "scope", "title": "Notes", "parent": None, "result": False},
+        {"id": "flat", "kind": "node", "title": "Flat result", "parent": "roadmap", "result": True, "status": "planned"},
+        {"id": "other", "kind": "node", "title": "Other result", "parent": "roadmap", "result": True, "status": "planned"},
+    ], [("other", "flat", 1, 0)]))
+    _walk(tmp_path, r"""
+      const search = await find('flat');
+      assert.strictEqual($$('.pm-hit').length, 1);
+      emit(search, 'keydown', {key: 'Enter'}); await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Flat result');
+      assert.strictEqual(location.hash, '#result=flat');
+    """, flat)
+
+
+def test_lists_page_through_every_entry_and_back_restores_the_search_and_scroll(tmp_path: Path) -> None:
+    hub = tmp_path / "hub"
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "c", "kind": "scope", "title": "Chapter", "parent": "roadmap", "result": False},
+        {"id": "c/hub", "kind": "node", "title": "Hub lemma", "parent": "c", "result": True, "status": "fully_proved"},
+    ]
+    records += [{"id": f"c/u{index:02d}", "kind": "node", "title": f"User {index:02d}", "parent": "c", "result": True,
+                 "status": "planned"} for index in range(20)]
+    project_map.write_project_map(hub, project_map.build_project_map(records, [(f"c/u{index:02d}", "c/hub", 1, 0) for index in range(20)]))
+    _walk(tmp_path, r"""
+      const search = $('.pm-search').querySelector('input'), reader = $('.pm-reader');
+      await open('hub');
+      assert.strictEqual(reader.querySelector('h2').textContent, 'Hub lemma');
+      assert.strictEqual(search.value, 'hub', 'the box keeps the query as typed');
+      // Twenty results use it: the first twelve show, and the rest are one button away.
+      const usedBy = () => $$('.pm-paged', reader).at(-1);
+      assert.strictEqual(usedBy().querySelectorAll('li').length, 12);
+      emit(usedBy().querySelector('.pm-show-more'), 'click');
+      assert.strictEqual(usedBy().querySelectorAll('li').length, 20);
+      assert(usedBy().querySelector('.pm-show-more').hidden, 'nothing is left to show');
+      // Following one and coming Back restores the search box, the reading pane's scroll and the announcement.
+      reader.scrollTop = 140;
+      emit($$('button', usedBy()).find(b => b.textContent.includes('User 15')), 'click'); await wait(40);
+      assert.strictEqual(reader.querySelector('h2').textContent, 'User 15');
+      assert.strictEqual(reader.scrollTop, 0, 'a new result opens at its top');
+      search.value = 'something else';
+      history.back(); await wait(40);
+      assert.strictEqual(reader.querySelector('h2').textContent, 'Hub lemma');
+      assert.strictEqual(search.value, 'hub');
+      assert.strictEqual(reader.scrollTop, 140);
+      assert.strictEqual($('.pm-sr').textContent, 'Showing Hub lemma');
+      emit($$('button').find(b => b.textContent === 'Whole project'), 'click'); await wait(30);
+      assert.strictEqual($('.pm-sr').textContent, 'Whole project');
+    """, hub)
+
+
+def test_one_click_picks_a_part_in_place_and_its_neighbours_are_a_row_away(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      await wait(20);
+      const tile = id => $$('.pm-part').find(node => node.getAttribute('data-part') === id);
+      const tap = async id => {
+        const rect = tile(id).querySelector('rect');
+        emit(rect, 'pointerdown', {button: 0, clientX: 30, clientY: 30, pointerId: 1});
+        emit(rect, 'pointerup', {button: 0, clientX: 30, clientY: 30, pointerId: 1});
+        await wait(40);
+      };
+      const names = role => $$('button', $('.pm-reader').querySelector('.pm-' + role))
+        .map(button => button.querySelector('.pm-link-name').querySelector('span').textContent);
+      // One click picks Analysis where it is: the pane names what it builds on, outlined, with an arrow from it.
+      await tap('Analysis');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Analysis');
+      assert.strictEqual(location.hash, '', 'picking is not navigation');
+      assert.deepStrictEqual(names('uses'), ['Algebra']);
+      assert(tile('Algebra').getAttribute('class').includes('pm-uses') && tile('Analysis').getAttribute('class').includes('pm-picked'));
+      assert.strictEqual($$('.pm-link').filter(path => !path.getAttribute('class').includes('pm-flowing')).length, 1);
+      // Dots flow along it from Algebra, which is used, into Analysis.
+      const flows = $$('.pm-flowing'), start = flows[0].getAttribute('d').match(/^M([-\d.]+),([-\d.]+)/).slice(1).map(Number);
+      const gap = id => { const r = tile(id).querySelector('rect'), x = +r.getAttribute('x'), y = +r.getAttribute('y');
+        return Math.hypot(Math.max(x - start[0], 0, start[0] - x - r.getAttribute('width')), Math.max(y - start[1], 0, start[1] - y - r.getAttribute('height'))); };
+      assert.strictEqual(flows.length, 1);
+      assert(gap('Algebra') < gap('Analysis'), 'the flow starts at Algebra');
+      // Its row picks Algebra where it sits, used by Analysis.
+      emit($('.pm-reader').querySelector('.pm-uses').querySelector('button'), 'click'); await wait(60);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Algebra');
+      assert.deepStrictEqual(names('used-by'), ['Analysis']);
+      // A second click on the picked part goes inside.
+      await tap('Algebra');
+      assert.strictEqual(location.hash, '#part=Algebra');
+      assert.strictEqual($$('.pm-link').length, 0);
+    """)
+
+
+def _groups(tmp_path: Path, *, exercises: int = 10, prefix: str = "e") -> Path:
+    """A chapter that builds up to Lagrange's theorem through cosets and the index, used by Cauchy, Sylow and Abel
+    summation; ten exercises use groups, so groups is a hub. ``exercises`` and ``prefix`` make another build."""
+    groups = tmp_path / "groups"
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False},
+        {"id": "Algebra/groups", "kind": "scope", "title": "Groups", "parent": "Algebra", "result": False},
+        {"id": "Algebra/exercises", "kind": "scope", "title": "Exercises", "parent": "Algebra", "result": False},
+        {"id": "Analysis", "kind": "scope", "title": "Analysis", "parent": "roadmap", "result": False},
+    ]
+    chapter = [("group", "Group", "fully_proved"), ("subgroup", "Subgroup", "fully_proved"), ("coset", "Coset", "proved"),
+               ("index", "Index", "stated"), ("lagrange", "Lagrange's theorem", "can_prove"), ("cauchy", "Cauchy's theorem", "planned"),
+               ("sylow", "Sylow's theorems", "planned")]
+    records += [{"id": f"Algebra/groups/{name}", "kind": "node", "title": title, "parent": "Algebra/groups", "result": True,
+                 "status": status, "route": f"../roadmap/Algebra/groups/index.html#{name}"} for name, title, status in chapter]
+    records += [{"id": f"Algebra/exercises/{prefix}{k}", "kind": "node", "title": f"Exercise {k}",
+                 "parent": "Algebra/exercises", "result": True, "status": "planned"} for k in range(exercises)]
+    records.append({"id": "Analysis/abel", "kind": "node", "title": "Abel summation", "parent": "Analysis", "result": True, "status": "planned"})
+    g = "Algebra/groups/"
+    relations = [(g + "subgroup", g + "group", 1, 0), (g + "coset", g + "subgroup", 1, 0), (g + "index", g + "coset", 1, 0),
+                 (g + "lagrange", g + "index", 1, 0), (g + "lagrange", g + "subgroup", 1, 0), (g + "cauchy", g + "lagrange", 0, 1),
+                 (g + "sylow", g + "cauchy", 1, 0), (g + "sylow", g + "lagrange", 1, 0), ("Analysis/abel", g + "lagrange", 1, 0)]
+    relations += [(f"Algebra/exercises/{prefix}{k}", g + "group", 1, 0) for k in range(exercises)]
+    project_map.write_project_map(groups, project_map.build_project_map(records, relations))
+    return groups
+
+
+_TO_LAGRANGE = r"""
+  (await open("Lagrange")).blur();
+  const card = id => $(`.pm-result[data-result="Algebra/groups/${id}"]`);
+  const click = async id => {
+    const rect = card(id).querySelector('rect');
+    await press(rect);
+  };
+  const panel = $('.pm-local'), level = () => panel.querySelector('[aria-pressed="true"]').textContent;
+  const drawn = () => $$('.pm-result').map(node => node.getAttribute('data-result').split('/').pop()).sort();
+  const where = id => ['x', 'y', 'width'].map(name => card(id).querySelector('rect').getAttribute(name)).join();
+"""
+
+
+def test_a_click_on_a_result_opens_its_local_graph_and_escape_and_back_restore_the_map(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      assert(panel.hidden && $$('.pm-part').length > 0);
+      const before = where('lagrange'), entries = history.length;
+      await click('lagrange');
+      // Level 1: the index and the coset it rests on, and the subgroup it uses directly; the map's parts make way, at
+      // once with reduced motion. What it feeds into is drawn too, and the reading pane shows the result as a click
+      // shows it.
+      assert(!panel.hidden && $$('.pm-part').length === 0);
+      assert.deepStrictEqual([$('.pm-ghost').children.length, $('.pm-flying').children.length], [0, 0]);
+      assert.strictEqual(panel.querySelector('.pm-local-title strong').textContent, "Lagrange's theorem");
+      assert.strictEqual(level(), '1');
+      assert.deepStrictEqual(drawn(), ['abel', 'cauchy', 'coset', 'index', 'lagrange', 'subgroup', 'sylow']);
+      // Groups, four steps back, is not shown at level 1.
+      assert.strictEqual(panel.querySelector('.pm-local-count').textContent, '3 / 4');
+      assert.strictEqual(panel.querySelector('.pm-local-count').title, 'Showing 3 of 4 results it builds on');
+      assert.strictEqual(panel.querySelector('.pm-local-extra').hidden, true);
+      assert.strictEqual(panel.querySelector('.pm-local-details').getAttribute('aria-expanded'), 'false');
+      assert(card('lagrange').getAttribute('class').includes('pm-selected'));
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
+      assert.strictEqual(history.length, entries + 1);
+      // Cauchy's theorem uses it only in its proof.
+      const routes = $$('.pm-card-route').map(path => path.querySelector('title').textContent);
+      assert(routes.includes("Cauchy's theorem uses Lagrange's theorem in its proof") && routes.includes("Lagrange's theorem uses Subgroup"), routes.join('; '));
+      // Level 3 shows the whole ancestry; groups, used by eleven results, is a chip that opens its own graph.
+      emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(10);
+      assert.strictEqual(level(), '3');
+      assert(!drawn().includes('group'), 'a hub is never a card');
+      const chip = panel.querySelector('.pm-hub');
+      assert.strictEqual(chip.textContent, 'Group');
+      assert.strictEqual(panel.querySelector('.pm-local-count').textContent, '4 / 4');
+      assert.strictEqual(history.length, entries + 1, 'a level is not a new place');
+      // A click on a card inside moves the focus there, at the same level, and Back returns. Index's level 3 draws
+      // nothing more than its level 2, which lists Group already, so level 2 is pressed.
+      await click('index');
+      assert.strictEqual(panel.querySelector('.pm-local-title strong').textContent, 'Index');
+      assert.strictEqual(level(), '2');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Index');
+      history.back(); await wait(40);
+      assert.strictEqual(panel.querySelector('.pm-local-title strong').textContent, "Lagrange's theorem");
+      // Escape goes back to the map as it was: the same camera, and Lagrange's theorem still selected from the search.
+      emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+      assert(panel.hidden && $$('.pm-part').length > 0);
+      assert.strictEqual(where('lagrange'), before);
+      assert(card('lagrange').getAttribute('class').includes('pm-selected'));
+      // Back reopens the graph, and once more returns to the search's arrival.
+      history.back(); await wait(40);
+      assert(!panel.hidden && level() === '3');
+      history.back(); await wait(40);
+      assert(panel.hidden && where('lagrange') === before);
+      // The chip opens the hub's own graph.
+      await click('lagrange');
+      emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(10);
+      emit(panel.querySelector('.pm-hub'), 'click'); await wait(40);
+      assert.strictEqual(panel.querySelector('.pm-local-title strong').textContent, 'Group');
+      assert.strictEqual(panel.querySelector('.pm-local-count').textContent, 'It builds on no other result.');
+      assert.strictEqual(panel.querySelector('.pm-local-count').title, 'It builds on no other result.');
+      // Eleven results use it: the eight most used are drawn, and the rest are counted under them.
+      assert($$('text').some(text => text.textContent === '+3 more'));
+    """, _groups(tmp_path))
+
+
+def test_every_way_out_of_a_local_graph_restores_the_map_and_back_draws_the_graph_where_it_was(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      const at = id => card(id) ? where(id) : 'not drawn', before = where('lagrange');
+      await click('lagrange');
+      const inGraph = at('lagrange');
+      const ways = {
+        Escape: () => emit(app, 'keydown', {key: 'Escape'}),
+        'Back to the map': () => emit(panel.querySelector('.pm-local-close'), 'click'),
+        Up: () => emit($$('button', $('.pm-tools')).find(b => b.textContent === '↑ Up'), 'click'),
+      };
+      for (const [way, leave] of Object.entries(ways)) {
+        leave(); await wait(30);
+        // The map as it was: the search's camera, with Lagrange's theorem still selected.
+        assert(panel.hidden, way);
+        assert.strictEqual(where('lagrange'), before, way);
+        assert(card('lagrange').getAttribute('class').includes('pm-selected'), way);
+        history.back(); await wait(40);
+        assert(!panel.hidden, way + ', then Back');
+        assert.strictEqual(at('lagrange'), inGraph, way + ', then Back');
+      }
+    """, _groups(tmp_path))
+
+
+_LONG = "Every finite group whose order a prime p divides has an element of order p"
+
+
+def _long_focus(tmp_path: Path, title: str = _LONG) -> Path:
+    """A result with a long title that uses five others directly, one of them the end of a chain eight long, and that
+    two others use."""
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False},
+        {"id": "Algebra/groups", "kind": "scope", "title": "Groups", "parent": "Algebra", "result": False},
+    ]
+    names = ["focus"] + [f"a{k}" for k in range(1, 9)] + [f"b{k}" for k in range(1, 5)] + ["u1", "u2"]
+    titles = {"focus": title} | {name: f"Step {name[1:]}" if name[0] == "a" else f"{name.upper()} result" for name in names[1:]}
+    records += [{"id": f"Algebra/groups/{name}", "kind": "node", "title": titles[name], "parent": "Algebra/groups", "result": True,
+                 "status": "planned"} for name in names]
+    g = "Algebra/groups/"
+    relations = [(g + "focus", g + used, 1, 0) for used in ("a1", "b1", "b2", "b3", "b4")]
+    relations += [(g + f"a{k}", g + f"a{k + 1}", 1, 0) for k in range(1, 8)]
+    relations += [(g + user, g + "focus", 1, 0) for user in ("u1", "u2")]
+    project_map.write_project_map(tmp_path / "long", project_map.build_project_map(records, relations))
+    return tmp_path / "long"
+
+
+def test_the_focus_card_shows_its_whole_title_and_the_links_into_it_end_apart(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      (await open('Every finite')).blur();
+      const id = 'Algebra/groups/focus', title = args.title, panel = $('.pm-local');
+      const rect = $(`.pm-result[data-result="${id}"]`).querySelector('rect');
+      await press(rect);
+      assert(!panel.hidden);
+      function check(label) {
+        const card = $(`.pm-result[data-result="${id}"]`).querySelector('rect');
+        const top = +card.getAttribute('y'), bottom = top + +card.getAttribute('height');
+        // Every line of the title, and the status line under it, inside the card.
+        const lines = $$(`text[data-key^="ct:${id}:"]`).sort((a, b) => a.getAttribute('y') - b.getAttribute('y'));
+        assert.strictEqual(lines.map(line => line.textContent).join(' '), title, label);
+        lines.concat($(`text[data-key="cm:${id}"]`)).forEach(text => {
+          const y = +text.getAttribute('y');
+          assert(y > top && y < bottom, label + ': "' + text.textContent + '" at ' + y + ', the card ' + top + ' to ' + bottom);
+        });
+        // The five links into it end at least ARROW_GAP (12 px) apart, each end rounded to a tenth: the focus is sized
+        // with a lane to spare for where another link's end across the gap moves one. The arrowheads are 6.4 px across.
+        const ends = $$('.pm-card-route').filter(path => path.getAttribute('data-to') === id)
+          .map(path => +path.getAttribute('d').match(/L(-?[\d.]+),(-?[\d.]+)$/)[2]).sort((a, b) => a - b);
+        assert.strictEqual(ends.length, 5, label);
+        ends.slice(1).forEach((y, i) => assert(y - ends[i] >= 11.85, label + ': the links end at ' + ends.join(', ')));
+        return Math.round(+card.getAttribute('width'));
+      }
+      // Level 1 fits the stage; level 3's chain is too long to, so the camera stops at the smallest zoom with titles.
+      const wide = check('level 1');
+      emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(10);
+      assert.strictEqual(check('level 3'), 180, 'the focus, 300 wide, at zoom 0.6');
+      assert(wide > 180, String(wide));
+    """, _long_focus(tmp_path), before=f"args.title = {json.dumps(_LONG)};")
+
+
+def test_a_formula_in_the_focus_title_keeps_a_line_spare_and_clear_of_the_status_line(tmp_path: Path) -> None:
+    title = r"Every finite group $G$ whose order a prime $p$ divides has an element of order $p$, and so a subgroup of order $p$"
+    _walk(tmp_path, r"""
+      window.AutoformMath = {refresh: () => Promise.resolve(true)};
+      (await open('Every finite')).blur();
+      const id = 'Algebra/groups/focus', panel = $('.pm-local');
+      const rect = $(`.pm-result[data-result="${id}"]`).querySelector('rect');
+      await press(rect);
+      assert(!panel.hidden);
+      // MathJax sets the title as HTML, clamped to the lines the card holds; every one of them ends above the status
+      // line, 11 px type at the card's foot.
+      function check(label) {
+        const title = $$('.pm-tex.pm-card-title').find(node => node.textContent.startsWith('Every finite'));
+        assert(title, label + ': the title is HTML');
+        const style = title.getAttribute('style'), top = +style.match(/top:(-?\d+)px/)[1];
+        const lines = +style.match(/-webkit-line-clamp:(\d+)/)[1];
+        const status = +$(`text[data-key="cm:${id}"]`).getAttribute('y');
+        assert(top + 17 * lines <= status - 11, label + ': the title runs to ' + (top + 17 * lines) + ', the status line at ' + status);
+        return lines;
+      }
+      check('level 1');
+      emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(10);
+      // At zoom 0.6, 180 px wide, the title's plain text takes five lines, and the card holds a sixth.
+      assert.strictEqual(check('level 3'), 6);
+    """, _long_focus(tmp_path, title))
+
+
+def _wide_graph(tmp_path: Path, ahead: int) -> Path:
+    """A result that builds on a chain four long, with four more results hanging from each of its first three links, and
+    that eight results use, ``ahead`` use those and ``ahead`` use those: at level 3, wider than the stage."""
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False},
+        {"id": "Algebra/wide", "kind": "scope", "title": "Wide", "parent": "Algebra", "result": False},
+    ]
+    names = ["focus", "a1", "a2", "a3", "a4"] + [f"d{k}" for k in range(12)] + [f"f{k}" for k in range(8)]
+    names += [f"{step}{k}" for step in "gh" for k in range(ahead)]
+    records += [{"id": f"Algebra/wide/{name}", "kind": "node", "title": name.upper(), "parent": "Algebra/wide", "result": True,
+                 "status": "planned"} for name in names]
+    w = "Algebra/wide/"
+    relations = [(w + "focus", w + "a1", 1, 0)] + [(w + f"a{k}", w + f"a{k + 1}", 1, 0) for k in range(1, 4)]
+    relations += [(w + f"a{1 + k % 3}", w + f"d{k}", 1, 0) for k in range(12)]
+    relations += [(w + f"f{k}", w + "focus", 1, 0) for k in range(8)]
+    relations += [(w + f"g{k}", w + f"f{k}", 1, 0) for k in range(ahead)] + [(w + f"h{k}", w + f"g{k}", 1, 0) for k in range(ahead)]
+    project_map.write_project_map(tmp_path / "wide", project_map.build_project_map(records, relations))
+    return tmp_path / "wide"
+
+
+@pytest.mark.parametrize(("ahead", "shown", "hidden"), [(8, "h0", "a4"), (1, "a4", "h0")])
+def test_a_graph_wider_than_the_stage_keeps_the_focus_neighbours_and_shows_the_side_with_more(
+    tmp_path: Path, ahead: int, shown: str, hidden: str
+) -> None:
+    _walk(tmp_path, r"""
+      (await open('FOCUS')).blur();
+      const card = name => $(`.pm-result[data-result="Algebra/wide/${name}"]`);
+      const rect = card('focus').querySelector('rect');
+      await press(rect);
+      emit($$('button', $('.pm-local')).find(b => b.textContent === '3'), 'click'); await wait(10);
+      // Whole across the 1200-pixel stage, or not there at all.
+      const whole = name => {
+        const node = card(name), box = node && node.querySelector('rect');
+        return Boolean(box) && +box.getAttribute('x') >= 0 && +box.getAttribute('x') + +box.getAttribute('width') <= 1200;
+      };
+      assert(['focus', 'a1', 'f0', 'f7'].every(whole), 'the focus, its direct use and its feeds');
+      // Three steps forward of eight each outnumber the far end of the ancestry, and three of one each do not.
+      assert(whole(args.shown) && !whole(args.hidden), args.shown + ' is shown and ' + args.hidden + ' is not');
+    """, _wide_graph(tmp_path, ahead), before=f"args.shown = {json.dumps(shown)}; args.hidden = {json.dumps(hidden)};")
+
+
+# Motion, with a clock the walk moves: animation frames see window.clock, and so does performance.now().
+_MOTION = r"""
+window.matchMedia = () => ({matches: false});
+window.clock = 0; window.performance.now = () => window.clock;
+const queue = window.requestAnimationFrame;
+window.requestAnimationFrame = run => queue(() => run(window.clock));
+"""
+
+
+def test_with_motion_the_cards_fly_out_of_the_map_into_the_graph_and_home_again(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      // The search's flight to Lagrange's theorem lands first.
+      window.clock += 1000; await wait();
+      const canvas = $('.pm-stage').querySelector('svg'), ghost = $('.pm-ghost');
+      const flying = () => $$('.pm-flying > g'), live = () => $$('.pm-result[data-result]').filter(node => !ghost.contains(node));
+      const rectOf = node => ['x', 'y', 'width', 'height'].map(name => +node.querySelector('rect').getAttribute(name));
+      const near = (a, b) => a.every((value, i) => Math.abs(value - b[i]) <= 1);
+      const mapLagrange = rectOf(card('lagrange')), mapCamera = where('lagrange'), parts = $$('.pm-part').length;
+      await click('lagrange');
+      // At the start, each card of the graph has a copy where it was on the map, or a dot where its part was, and
+      // waits hidden at its own place; the map is all still there.
+      assert(!panel.hidden && live().length === 7, String(live().length));
+      assert(live().every(node => node.classList.contains('pm-arriving')), 'the cards wait for their copies');
+      assert.strictEqual(flying().length, 7);
+      const copy = flying().find(node => node.classList.contains('pm-selected')), landing = rectOf(card('lagrange'));
+      assert(copy && near(rectOf(copy), mapLagrange), 'Lagrange flies from its card on the map');
+      assert.strictEqual($$('.pm-part', ghost).length, parts);
+      assert.strictEqual(ghost.style.opacity, '1');
+      // Halfway, the map is half faded and the focus halfway to its place.
+      window.clock += 240; await wait(1);
+      assert.strictEqual(ghost.style.opacity, '0.5');
+      assert(near(rectOf(copy), mapLagrange.map((value, i) => (value + landing[i]) / 2)), 'halfway at ' + rectOf(copy));
+      // Landed: no copies and no map, and the cards in their places, visible.
+      window.clock += 1000; await wait();
+      assert.deepStrictEqual([flying().length, ghost.children.length], [0, 0]);
+      assert(live().every(node => !node.classList.contains('pm-arriving')), 'every card landed');
+      assert(near(rectOf(card('lagrange')), landing));
+      // A press during a move ends it where it would have ended.
+      emit($$('button', panel).find(b => b.textContent === '3'), 'click'); await wait(5);
+      assert(flying().length > 0, 'a level carries the cards too');
+      emit(canvas, 'pointerdown', {button: 0, clientX: 5, clientY: 5, pointerId: 2});
+      emit(canvas, 'pointerup', {button: 0, clientX: 5, clientY: 5, pointerId: 2}); await wait(5);
+      assert.deepStrictEqual([flying().length, ghost.children.length], [0, 0]);
+      assert(live().every(node => !node.classList.contains('pm-arriving')), 'a press lands every card');
+      // Escape carries the cards home, to the map as it was: its camera, and Lagrange's theorem still selected.
+      emit(app, 'keydown', {key: 'Escape'}); await wait(5);
+      assert(panel.hidden && flying().length > 0, 'the cards fly home');
+      assert(card('lagrange').getAttribute('class').includes('pm-arriving'));
+      window.clock += 1000; await wait();
+      assert.deepStrictEqual([flying().length, ghost.children.length], [0, 0]);
+      assert.strictEqual(where('lagrange'), mapCamera);
+      assert(card('lagrange').getAttribute('class').includes('pm-selected'));
+      assert(!card('lagrange').getAttribute('class').includes('pm-arriving'));
+    """, _groups(tmp_path), before=_MOTION)
+
+
+def test_with_motion_a_formula_title_the_graph_leaves_fades_out_with_the_map(tmp_path: Path) -> None:
+    library = tmp_path / "formulas"
+    project_map.write_project_map(library, project_map.build_project_map([
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False, "area": "Algebra"},
+        {"id": "Algebra/order", "kind": "scope", "title": "Orders", "parent": "Algebra", "result": False, "navigation": "module"},
+        {"id": "Algebra/order/abel", "kind": "node", "title": r"Abel summation for $\mathbb{R}$", "parent": "Algebra/order",
+         "result": True, "status": "planned"},
+        {"id": "Algebra/order/lagrange", "kind": "node", "title": "Lagrange's theorem", "parent": "Algebra/order", "result": True,
+         "status": "planned"},
+        {"id": "Algebra/order/index", "kind": "node", "title": "Index of $H$ in $G$", "parent": "Algebra/order", "result": True,
+         "status": "planned"},
+    ], [("Algebra/order/abel", "Algebra/order/lagrange", 1, 0)]))
+    _walk(tmp_path, r"""
+      window.AutoformMath = {refresh: () => Promise.resolve(true)};
+      (await open('abel')).blur();
+      window.clock += 1000; await wait();
+      const ghost = $('.pm-tex-ghost'), index = () => $$('.pm-tex').find(node => node.textContent.startsWith('Index of'));
+      assert(index() && !ghost.contains(index()), "Index's formula title is HTML on the map");
+      const rect = $('.pm-result[data-result="Algebra/order/abel"]').querySelector('rect');
+      await press(rect);
+      // The graph of Abel summation leaves Index out: its title fades with the map, while Abel's waits for its card.
+      assert(!$('.pm-local').hidden && ghost.contains(index()) && ghost.style.opacity === '1');
+      assert($$('.pm-tex').find(node => node.textContent.startsWith('Abel')).classList.contains('pm-arriving'));
+      window.clock += 240; await wait(1);
+      assert.strictEqual(ghost.style.opacity, '0.5');
+      window.clock += 1000; await wait();
+      assert(ghost.children.length === 0 && !index(), 'gone once the cards land');
+    """, library, before=_MOTION)
+
+
+def test_on_the_bundled_example_a_result_opens_its_local_graph_a_click_inside_moves_it_and_back_returns(tmp_path: Path) -> None:
+    # Hubs, via edges and the cap need a larger library than the example (the synthetic one in test_project_map_local).
+    blueprint = tmp_path / "project/blueprint"
+    shutil.copytree(_EXAMPLE / "blueprint", blueprint)
+    render.render_site(blueprint, tmp_path / "site", lean_root=blueprint.parent)
+    _walk(tmp_path, r"""
+      await wait(20);
+      const card = id => $(`.pm-result[data-result="${id}"]`), panel = $('.pm-local');
+      const title = () => panel.querySelector('.pm-local-title strong').textContent;
+      const where = id => ['x', 'y', 'width'].map(name => card(id).querySelector('rect').getAttribute(name)).join();
+      const click = async id => {
+        const rect = card(id).querySelector('rect');
+        await press(rect);
+      };
+      const recovery = 'infimum-loss/theorems/supervision-recovery', before = where(recovery);
+      await click(recovery);
+      // All six results it builds on, across both chapters: two used in its statement, two only in its proof, and
+      // full supervision, which it uses directly though a result it uses in its proof already uses it.
+      assert.strictEqual(title(), 'Supervision recovery');
+      assert.strictEqual(panel.querySelector('.pm-local-count').textContent, '6 / 6');
+      assert.deepStrictEqual($$('.pm-result').map(node => node.getAttribute('data-result')).sort(), [
+        'full-supervision/definitions/full-supervision', 'infimum-loss/definitions/eligibility', 'infimum-loss/definitions/non-ambiguity',
+        'infimum-loss/theorems/infimum-loss', 'infimum-loss/theorems/non-ambiguity-determinism',
+        'infimum-loss/theorems/supervision-non-ambiguous', recovery]);
+      const routes = $$('.pm-card-route').map(path => path.querySelector('title').textContent);
+      assert(['Supervision recovery uses Full supervision', 'Supervision recovery uses Infimum loss',
+        'Supervision recovery uses Non-ambiguity determinism in its proof'].every(route => routes.includes(route)), routes.join('; '));
+      // A click inside moves the graph; Back returns to the result it opened on, and then to the map as it was.
+      await click('infimum-loss/theorems/infimum-loss');
+      assert.strictEqual(title(), 'Infimum loss');
+      history.back(); await wait(40);
+      assert.strictEqual(title(), 'Supervision recovery');
+      history.back(); await wait(40);
+      assert(panel.hidden && card(recovery).getAttribute('class').includes('pm-selected'));
+      assert.strictEqual(where(recovery), before);
+    """, tmp_path / "site" / project_map.MAP_DIRECTORY, hash="#result=infimum-loss/theorems/supervision-recovery")
+
+
+def test_keyboard_focus_stays_on_the_graph_after_a_chip_and_on_the_map_after_closing(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      await click('lagrange');
+      emit(panel.querySelector('[data-level="3"]'), 'click'); await wait(10);
+      // A chip pressed from the keyboard goes with the panel it was in; focus goes to the hub's card. The chips are under
+      // Details, which a keyboard opens first.
+      const details = panel.querySelector('.pm-local-details');
+      details.focus(); emit(details, 'click');
+      assert.strictEqual(details.getAttribute('aria-expanded'), 'true');
+      const chip = panel.querySelector('.pm-hub');
+      chip.focus(); emit(chip, 'click'); await wait(40);
+      assert.strictEqual(panel.querySelector('.pm-local-title strong').textContent, 'Group');
+      assert.strictEqual(document.activeElement, card('group'));
+      // "Back to the map" hides the panel it is in; focus goes to the selection's card on the map.
+      const close = panel.querySelector('.pm-local-close');
+      close.focus(); emit(close, 'click'); await wait(30);
+      assert(panel.hidden);
+      assert.strictEqual(document.activeElement, card('lagrange'));
+    """, _groups(tmp_path))
+
+
+def test_the_second_press_of_a_double_click_opens_nothing_in_the_graph_the_first_drew(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      await click('lagrange');
+      const title = () => panel.querySelector('.pm-local-title strong').textContent;
+      // The browser counts the presses on the mousedown between pointerdown and pointerup.
+      const pressCounted = async (id, detail) => {
+        const rect = card(id).querySelector('rect');
+        emit(rect, 'pointerdown', {button: 0, pointerId: 1}); emit(rect, 'mousedown', {button: 0, detail});
+        emit(rect, 'pointerup', {button: 0, pointerId: 1}); await wait(40);
+      };
+      await pressCounted('index', 2);
+      assert.strictEqual(title(), "Lagrange's theorem");
+      emit(panel.querySelector('[data-level="3"]'), 'click', {detail: 2}); await wait(10);
+      assert.strictEqual(level(), '1');
+      // A press of its own still moves the graph.
+      await pressCounted('index', 1);
+      assert.strictEqual(title(), 'Index');
+    """, _groups(tmp_path))
+
+
+def test_escape_after_the_stage_turns_finds_the_selection_in_the_new_packing(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      await click('lagrange');
+      // The stage turns portrait: the world is packed again for it, and the graph stays open.
+      window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 600, 900);
+      window.resizeNow(); await wait(20);
+      assert(!panel.hidden);
+      // Escape lands on Lagrange's theorem where the new packing put it, as a search lands it: across the middle, a
+      // third of the way down.
+      emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+      assert(panel.hidden && card('lagrange').getAttribute('class').includes('pm-selected'));
+      const box = card('lagrange').querySelector('rect'), get = name => +box.getAttribute(name);
+      const at = [get('x') + get('width') / 2, get('y') + get('height') / 2];
+      assert(Math.abs(at[0] - 300) < 2 && Math.abs(at[1] - 270) < 2, at.join());
+    """, _groups(tmp_path), before="window.ResizeObserver = class { constructor(run) { window.resizeNow = run; } observe() {} };")
+
+
+def test_every_hub_a_result_builds_on_can_be_opened_past_the_twelfth(tmp_path: Path) -> None:
+    hubs, part = tmp_path / "hubs", "Algebra/hubs"
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False},
+        {"id": part, "kind": "scope", "title": "Hubs", "parent": "Algebra", "result": False},
+    ]
+    # The focus and ten others each use thirteen hubs.
+    users = [f"{part}/focus"] + [f"{part}/u{k}" for k in range(10)]
+    records += [{"id": node, "kind": "node", "title": node.rsplit("/", 1)[1], "parent": part, "result": True, "status": "planned"}
+                for node in users]
+    records += [{"id": f"{part}/h{k:02d}", "kind": "node", "title": f"Hub {k:02d}", "parent": part, "result": True,
+                 "status": "planned"} for k in range(13)]
+    relations = [(user, f"{part}/h{k:02d}", 1, 0) for user in users for k in range(13)]
+    project_map.write_project_map(hubs, project_map.build_project_map(records, relations))
+    _walk(tmp_path, r"""
+      await wait(20);
+      const rect = $('.pm-result[data-result="Algebra/hubs/focus"]').querySelector('rect');
+      await press(rect);
+      const panel = $('.pm-local'), chips = () => $$('.pm-hub', panel);
+      assert.strictEqual(panel.querySelector('.pm-local-count').textContent, '13 / 13');
+      assert.strictEqual(chips().length, 12);
+      // Details shows the chips; its state is its own, not the "+1 more" button's.
+      const details = () => panel.querySelector('.pm-local-details');
+      emit(details(), 'click');
+      assert.strictEqual(details().getAttribute('aria-expanded'), 'true');
+      assert.strictEqual(panel.querySelector('.pm-local-extra').hidden, false);
+      // The thirteenth is a press away, and opens its own graph, with Details still open.
+      const more = panel.querySelector('.pm-chips-more');
+      assert.strictEqual(more.textContent, '+1 more');
+      emit(more, 'click'); await wait(10);
+      assert.strictEqual(chips().length, 13);
+      assert.strictEqual(document.activeElement, chips()[12]);
+      emit(chips()[12], 'click'); await wait(40);
+      assert.strictEqual(panel.querySelector('.pm-local-title strong').textContent, 'Hub 12');
+      assert.deepStrictEqual([details().getAttribute('aria-expanded'), panel.querySelector('.pm-local-extra').hidden], ['true', false]);
+    """, hubs, hash="#result=Algebra/hubs/focus")
+
+
+def test_a_result_that_builds_only_on_hubs_counts_them(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      // Subgroup and every exercise use only Group, a hub: the panel lists it and counts it. Subgroup's level 2 reaches
+      // forward, so it offers levels and the count names the level.
+      await click('lagrange');
+      await click('subgroup');
+      const count = () => panel.querySelector('.pm-local-count').textContent, chips = () => $$('.pm-hub', panel).map(chip => chip.textContent);
+      assert.deepStrictEqual([count(), chips()], ['1 / 1', ['Group']]);
+      assert.strictEqual($('.pm-sr').textContent, 'Local graph of Subgroup, level 1. Showing 1 of 1 result it builds on');
+    """, _groups(tmp_path))
+
+
+def test_a_level_that_adds_nothing_cannot_be_chosen_and_a_graph_where_none_adds_shows_no_levels(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      const button = n => panel.querySelector(`[data-level="${n}"]`);
+      const title = () => panel.querySelector('.pm-local-title strong').textContent;
+      await click('lagrange');
+      // Lagrange's theorem's level 2 draws what its level 1 does: Group, all that level 3 adds, is four steps back.
+      assert.deepStrictEqual([1, 2, 3].map(n => button(n).getAttribute('aria-disabled')), [null, 'true', null]);
+      assert.strictEqual(button(2).title, 'Shows nothing more than level 1');
+      emit(button(2), 'click'); await wait(10);
+      assert.strictEqual(level(), '1');
+      // Level 3, chosen here, carries over to Index, whose level 3 adds nothing to its level 2: level 2 is pressed,
+      // and the choice comes back with Lagrange's theorem.
+      emit(button(3), 'click'); await wait(10);
+      await click('index');
+      assert.deepStrictEqual([title(), level(), button(3).getAttribute('aria-disabled')], ['Index', '2', 'true']);
+      history.back(); await wait(40);
+      assert.deepStrictEqual([title(), level()], ["Lagrange's theorem", '3']);
+      // Group builds on nothing, but its levels reach forward: two steps to Coset and Lagrange's theorem, three to
+      // what uses those.
+      const disabled = () => [1, 2, 3].map(n => button(n).getAttribute('aria-disabled'));
+      emit(panel.querySelector('.pm-hub'), 'click'); await wait(40);
+      assert.deepStrictEqual([title(), disabled(), level()], ['Group', [null, null, null], '3']);
+      // An exercise builds only on Group, a hub every level lists, and nothing builds on it: it offers no levels.
+      const exercise = $('.pm-result[data-result="Algebra/exercises/e0"]').querySelector('rect');
+      await press(exercise);
+      assert.deepStrictEqual([title(), panel.querySelector('.pm-local-levels')], ['Exercise 0', null]);
+      history.back(); await wait(40);
+      // Subgroup builds only on Group; its level 2 reaches two steps forward, and its level 3 adds nothing more.
+      await click('subgroup');
+      assert.deepStrictEqual([title(), disabled(), level()], ['Subgroup', [null, null, 'true'], '2']);
+      // The choice survives all three: Lagrange's theorem, among what Subgroup feeds into, opens at level 3 again.
+      await click('lagrange');
+      assert.deepStrictEqual([title(), level()], ["Lagrange's theorem", '3']);
+      // Pressing 2 where it stands in for 3 makes 2 the choice: back at Lagrange's theorem, whose level 2 adds
+      // nothing, level 1 is drawn.
+      await click('index');
+      emit(button(2), 'click'); await wait(10);
+      assert.deepStrictEqual([title(), level()], ['Index', '2']);
+      await click('lagrange');
+      assert.deepStrictEqual([title(), level()], ["Lagrange's theorem", '1']);
+      // Back to Index keeps that choice.
+      history.back(); await wait(40);
+      assert.strictEqual(title(), 'Index');
+      await click('lagrange');
+      assert.deepStrictEqual([title(), level()], ["Lagrange's theorem", '1']);
+    """, _groups(tmp_path))
+
+
+def test_escape_from_a_local_graph_opened_with_nothing_selected_returns_to_the_part_in_view(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg'), trail = () => $$('li', $('.pm-trail')).map(li => li.textContent);
+      const card = id => $(`.pm-result[data-result="Algebra/groups/${id}"]`);
+      // Zoom into Groups, so the view follows the part it is in, with nothing selected.
+      for (let i = 0; i < 12 && !(card('lagrange') && card('lagrange').getAttribute('class').includes('pm-card')); i++) {
+        const box = card('lagrange').querySelector('rect'), x = +box.getAttribute('x') + box.getAttribute('width') / 2;
+        emit(canvas, 'wheel', {deltaX: 0, deltaY: -200, ctrlKey: true, clientX: x, clientY: +box.getAttribute('y') + 10}); await wait(6);
+      }
+      await wait(20);
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra', 'Groups']);
+      const where = () => ['x', 'y', 'width'].map(name => card('lagrange').querySelector('rect').getAttribute(name)).join();
+      const before = where(), rect = card('lagrange').querySelector('rect');
+      await press(rect);
+      assert(!$('.pm-local').hidden);
+      emit(app, 'keydown', {key: 'Escape'}); await wait(30);
+      // Nothing selected, the same camera, and the trail and reading pane on Groups, as before the click.
+      assert($('.pm-local').hidden && !$('.pm-result.pm-selected'));
+      assert.strictEqual(where(), before);
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra', 'Groups']);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Groups');
+    """, _groups(tmp_path))
+
+
+def test_without_its_relations_file_a_click_on_a_result_still_selects_it(tmp_path: Path) -> None:
+    _walk(tmp_path, _TO_LAGRANGE + r"""
+      await click('index');
+      assert(panel.hidden, 'no local graph without its data');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Index');
+      assert(card('index').getAttribute('class').includes('pm-selected'));
+      assert($('.pm-hint').textContent.includes('relations.json'), $('.pm-hint').textContent);
+      errors.splice(0);
+    """, _groups(tmp_path), fail="relations.json")
+
+
+def test_a_relations_file_from_another_build_opens_no_graph_and_the_click_still_selects(tmp_path: Path) -> None:
+    # A deploy between the two downloads pairs search.json with relations.json from another build: one with a result
+    # fewer, or one with as many results and one renamed.
+    for name, other in (("fewer", {"exercises": 9}), ("renamed", {"prefix": "x"})):
+        groups = _groups(tmp_path / name)
+        shutil.copy(_groups(tmp_path / name / "other", **other) / "relations.json", groups / "relations.json")
+        _walk(tmp_path / name, _TO_LAGRANGE + r"""
+          await click('index');
+          assert(panel.hidden, 'no local graph from two builds');
+          assert.strictEqual($('.pm-reader').querySelector('h2').textContent, 'Index');
+          assert(card('index').getAttribute('class').includes('pm-selected'));
+          const hint = $('.pm-hint').textContent;
+          assert(hint.includes('relations.json and search.json are from different builds'), hint);
+          errors.splice(0);
+        """, groups)
+
+
+def test_a_part_file_that_arrives_late_does_not_take_the_map_back(tmp_path: Path) -> None:
+    groups = "parts/" + project_map.part_file("Algebra/groups")
+    assert groups != "parts/" + project_map.part_file("Analysis/series")
+    _walk(tmp_path, r"""
+      const search = $('.pm-search').querySelector('input'), go = async query => {
+        await open(query);
+      };
+      // The reading pane keeps the title's TeX for MathJax.
+      const ABEL = 'Abel summation for \\(\\mathbb{R}\\)';
+      // Lagrange's part is still loading when the reader asks for Abel summation instead.
+      await go('Subgroup.card_dvd');
+      await go('abel_summation');
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, ABEL);
+      net.release('GROUPS'); await wait(40);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, ABEL);
+      assert.strictEqual(location.hash, '#result=' + encodeURIComponent('Analysis/series/abel'));
+    """.replace("GROUPS", groups), hold=groups)
+
+
+def test_a_file_that_failed_once_loads_when_asked_again(tmp_path: Path) -> None:
+    groups = "parts/" + project_map.part_file("Algebra/groups")
+    _walk(tmp_path, r"""
+      // The opening's request for Groups failed: the map says so where it can be seen.
+      assert($('.pm-hint').textContent.startsWith('Something went wrong'), $('.pm-hint').textContent);
+      await open('Subgroup.card_dvd');
+      // Asked again, the file loads, and the warning goes.
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
+      assert.strictEqual(net.log.filter(name => name === 'GROUPS').length, 2);
+      assert(!$('.pm-hint').textContent.startsWith('Something went wrong'), $('.pm-hint').textContent);
+      // The one failure the network caused is the only error logged.
+      assert.deepStrictEqual(errors.map(error => error.split('\n')[0]), ['TypeError: the network dropped GROUPS']); errors.length = 0;
+    """.replace("GROUPS", groups), fail=groups)
+
+
+def test_history_holds_one_entry_per_place_and_the_camera_a_flight_ends_at(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      // A deep link is one entry, and it shows its result.
+      assert.strictEqual(history.length, 1);
+      assert.strictEqual($('.pm-reader').querySelector('h2').textContent, "Lagrange's theorem");
+      const card = () => ['x', 'y', 'width'].map(name => Math.round(+$('.pm-result.pm-selected').querySelector('rect').getAttribute(name))).join();
+      // Going to the same place again is not a new entry.
+      const whole = $$('button').find(b => b.textContent === 'Whole project');
+      emit(whole, 'click'); await wait(30);
+      const entries = history.length;
+      emit(whole, 'click'); await wait(30);
+      for (let i = 0; i < 3; i++) { emit($('.pm-stage').querySelector('svg'), 'keydown', {key: 'Escape'}); await wait(5); }
+      assert.strictEqual(history.length, entries);
+      // Back and Forward return to the camera the flight to Lagrange's theorem ended at.
+      history.back(); await wait(40);
+      const arrived = card();
+      history.forward(); await wait(40);
+      history.back(); await wait(40);
+      assert.strictEqual(card(), arrived);
+      // Back before the camera write lands, then Forward: the entry was pushed before the flight, and still ends there.
+      history.forward(); await wait(40);
+      emit(whole, 'click'); await wait(30);
+      const before = history.length, input = $('.pm-search').querySelector('input');
+      input.value = 'Lagrange'; emit(input, 'focus'); emit(input, 'input'); await wait(20); emit(input, 'input'); await wait(5);
+      emit(input, 'keydown', {key: 'Enter'});
+      for (let i = 0; i < 50 && history.length === before; i++) await new Promise(resolve => setImmediate(resolve));
+      history.back(); await wait(40);
+      history.forward(); await wait(40);
+      assert.strictEqual(card(), arrived);
+    """, hash="#result=" + "Algebra%2Fgroups%2Flagrange")
+
+
+def test_a_title_held_at_the_top_is_drawn_as_in_its_band(tmp_path: Path) -> None:
+    sections = ["Sylow theorems and their applications", "Group actions", "Sylow subgroups of finite groups and their normalisers",
+                "Solvable and nilpotent groups", "The structure of finite abelian groups and their duals", "Representations of finite groups"]
+    records: list[dict[str, object]] = [
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "A", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False},
+        {"id": "B", "kind": "scope", "title": "Analysis", "parent": "roadmap", "result": False},
+    ]
+    for index, title in enumerate(sections):
+        records.append({"id": f"A/s{index}", "kind": "scope", "title": title, "parent": "A", "result": False})
+        records += [{"id": f"A/s{index}/r{n}", "kind": "node", "title": f"Result {n}", "parent": f"A/s{index}", "result": True,
+                     "status": "planned"} for n in range(8)]
+    records += [{"id": f"B/r{n}", "kind": "node", "title": f"Result {n}", "parent": "B", "result": True, "status": "planned"} for n in range(5)]
+    sectioned = tmp_path / "sectioned"
+    project_map.write_project_map(sectioned, project_map.build_project_map(records, []))
+    _walk(tmp_path, r"""
+      // Its size, lines and results line; a long title in a one-line band, and one wrapped in a two-line band.
+      const drawn = id => {
+        const lines = $$('.pm-title').filter(t => (t.dataset.key || '').startsWith('lt:' + id + ':'));
+        return {size: (/font-size:(\d+)px/.exec(lines[0].getAttribute('style') || '') || [0, '15'])[1], lines: lines.map(t => t.textContent),
+          meta: $$('.pm-meta').some(m => m.dataset.key === 'lm:' + id)};
+      };
+      const ids = ['A/s0', 'A/s2'], before = ids.map(drawn);
+      assert(before.every(title => title.size > 15 && title.meta), JSON.stringify(before));
+      // Panned until the top row runs above the stage, under the pinned "Algebra", where their titles are held.
+      emit($('.pm-stage').querySelector('svg'), 'wheel', {deltaX: 0, deltaY: 120, clientX: 10, clientY: 10}); await wait(20);
+      assert(ids.every(id => $$('.pm-backdrop').some(b => b.dataset.key === 'lb:' + id)), 'the titles are held');
+      assert.deepStrictEqual(ids.map(drawn), before);
+    """, sectioned, hash="#part=A")
+
+
+def test_titles_always_draw_above_backdrops(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg');
+      const check = () => {
+        const nodes = []; (function walk(node) { nodes.push(node); Array.from(node.children).forEach(walk); })(canvas);
+        const kind = node => (node.getAttribute && node.getAttribute('class') || '');
+        const lastBackdrop = nodes.findLastIndex(node => kind(node).includes('pm-backdrop'));
+        const firstTitle = nodes.findIndex(node => kind(node).includes('pm-title'));
+        assert(lastBackdrop < 0 || firstTitle < 0 || lastBackdrop < firstTitle, 'a backdrop is drawn over a title');
+        return lastBackdrop >= 0;
+      };
+      // Zooming into the topics turns some titles into overlays on backdrops, after others were drawn.
+      const big = $$('.pm-part').find(n => n.getAttribute('data-part') === 'Big').querySelector('rect');
+      const x = +big.getAttribute('x') + big.getAttribute('width') / 2, y = +big.getAttribute('y') + big.getAttribute('height') / 2;
+      let backdrops = check();
+      for (let i = 0; i < 10; i++) { emit(canvas, 'wheel', {deltaX: 0, deltaY: -150, ctrlKey: true, clientX: x, clientY: y}); await wait(10); backdrops = check() || backdrops; }
+      assert(backdrops, 'some title went over its box');
+    """, _wide(tmp_path))
+
+
+def test_the_outline_keeps_focus_when_a_region_arrives(tmp_path: Path) -> None:
+    analysis = "parts/" + project_map.part_file("Analysis")
+    _walk(tmp_path, r"""
+      const button = () => $$('button', $('.pm-side')).find(b => b.dataset.part === 'Algebra');
+      button().focus();
+      net.release('ANALYSIS'); await wait(40);
+      // The outline now lists Analysis's parts, and focus is still on Algebra's row.
+      assert($$('button', $('.pm-side')).some(b => b.dataset.part === 'Analysis/series'), 'the outline grew');
+      assert.strictEqual(document.activeElement, button());
+    """.replace("ANALYSIS", analysis), hold=analysis)
+
+
+def test_escape_and_up_go_back_one_level_at_a_time(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const trail = () => $$('li', $('.pm-trail')).map(li => li.textContent), escape = async () => { emit(app, 'keydown', {key: 'Escape'}); await wait(30); };
+      const search = $('.pm-search').querySelector('input');
+      await open('Subgroup.card_dvd');
+      search.blur();
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra', 'Groups', "Lagrange's theorem"]);
+      // The first Escape lets go of the result; each one after goes up a level.
+      await escape();
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra', 'Groups']);
+      await escape();
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra']);
+      await escape();
+      assert.deepStrictEqual(trail(), ['Library']);
+      // The Up button goes from a result to its part, then to the part around that.
+      search.value = 'Subgroup.card_dvd'; emit(search, 'input'); await wait(5); emit(search, 'keydown', {key: 'Enter'}); await wait(40);
+      const up = $$('button').find(b => b.getAttribute('aria-label') === 'Up one level');
+      emit(up, 'click'); await wait(40);
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra', 'Groups']);
+      emit(up, 'click'); await wait(40);
+      assert.deepStrictEqual(trail(), ['Library', 'Algebra']);
+    """)
+
+
+def test_modified_keys_and_a_release_off_the_map_leave_the_view_alone(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg');
+      const left = () => +$$('.pm-part').find(n => n.getAttribute('data-part') === 'Algebra').querySelector('rect').getAttribute('x');
+      const start = left();
+      // Command-Left and Alt-Left are the browser's Back, and Control-0 resets its zoom: the map lets them through.
+      for (const key of [{key: 'ArrowLeft', metaKey: true}, {key: 'ArrowLeft', altKey: true}, {key: '0', ctrlKey: true}]) {
+        const event = emit(canvas, 'keydown', key); await wait(10);
+        assert.strictEqual(event.defaultPrevented, false, JSON.stringify(key));
+      }
+      assert.strictEqual(left(), start);
+      emit(canvas, 'keydown', {key: 'ArrowLeft'}); await wait(10);
+      assert.notStrictEqual(left(), start, 'a plain arrow still pans');
+      // A press released off the map sends no pointerup here; the next move, with no button down, pans nothing.
+      const moved = left();
+      emit(canvas, 'pointerdown', {button: 0, buttons: 1, pointerType: 'mouse', pointerId: 1, clientX: 300, clientY: 300});
+      emit(canvas, 'pointermove', {buttons: 0, pointerType: 'mouse', pointerId: 1, clientX: 360, clientY: 300}); await wait(10);
+      assert.strictEqual(left(), moved);
+    """)
+
+
+def test_a_pinch_zooms_and_back_from_an_outline_part_keeps_the_pane(tmp_path: Path) -> None:
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg'), reader = $('.pm-reader');
+      const width = () => +$$('.pm-part').find(n => n.getAttribute('data-part') === 'Algebra').querySelector('rect').getAttribute('width');
+      // Two fingers spreading from 100 to 200 px apart zoom twice as close, and lifting them picks nothing.
+      const touch = (type, id, x) => emit(canvas, type, {button: 0, pointerType: 'touch', pointerId: id, clientX: x, clientY: 300});
+      const before = width();
+      touch('pointerdown', 1, 300); touch('pointerdown', 2, 400); touch('pointermove', 2, 500); await wait(10);
+      assert(Math.abs(width() / before - 2) < 0.01, String(width() / before));
+      touch('pointerup', 2, 500); touch('pointerup', 1, 300); await wait(10);
+      assert.strictEqual($$('.pm-part').filter(n => n.getAttribute('class').includes('pm-picked')).length, 0);
+      // Back from a part chosen in the outline returns the reading pane to where it was scrolled.
+      emit($$('button').find(b => b.textContent === 'Whole project'), 'click'); await wait(30);
+      reader.scrollTop = 120;
+      emit($$('button', $('.pm-side')).find(b => b.dataset.part === 'Analysis'), 'click'); await wait(40);
+      assert.strictEqual(reader.scrollTop, 0, 'the part opens at the top of its pane');
+      history.back(); await wait(40);
+      assert.strictEqual(reader.scrollTop, 120);
+    """)
+
+
+def test_titles_with_formulas_are_typeset_once_by_the_sites_mathjax(tmp_path: Path) -> None:
+    library = tmp_path / "formulas"
+    project_map.write_project_map(library, project_map.build_project_map([
+        {"id": "roadmap", "kind": "scope", "title": "Library", "parent": None, "result": False},
+        {"id": "Algebra", "kind": "scope", "title": "Algebra", "parent": "roadmap", "result": False, "area": "Algebra"},
+        {"id": "Algebra/order", "kind": "scope", "title": "Groups of order $p^2$", "parent": "Algebra", "result": False,
+         "navigation": "module"},
+        {"id": "Algebra/order/abel", "kind": "node", "title": r"Abel summation for $\mathbb{R}$", "parent": "Algebra/order",
+         "result": True, "status": "planned"},
+        {"id": "Algebra/order/lagrange", "kind": "node", "title": "Lagrange's theorem", "parent": "Algebra/order", "result": True,
+         "status": "planned"},
+        {"id": "Algebra/order/price", "kind": "node", "title": "A $5 bound", "parent": "Algebra/order", "result": True,
+         "status": "planned"},
+    ], []))
+    _walk(tmp_path, r"""
+      const canvas = $('.pm-stage').querySelector('svg'), layer = $('.pm-tex-layer');
+      const show = async () => {
+        await open('abel');
+      };
+      const svgText = () => $$('text').map(node => node.textContent).join(' | ');
+      // Without the site's MathJax, a formula is drawn as readable SVG text.
+      await show();
+      assert(svgText().includes('Abel summation for ℝ'), svgText());
+      assert.strictEqual(layer.children.length, 0);
+      // With it, the titles with formulas move to HTML for MathJax to set, each once; the others stay SVG text.
+      const asked = [];
+      window.AutoformMath = {refresh: root => { asked.push(root); return Promise.resolve(true); }};
+      emit(canvas, 'keydown', {key: '+'}); await wait(20);
+      const card = $$('.pm-tex').find(node => node.classList.contains('pm-card-title'));
+      assert(card, 'the card title is HTML');
+      assert.deepStrictEqual($$('.arithmatex', card).map(node => node.textContent), ['\\(\\mathbb{R}\\)']);
+      assert(!svgText().includes('Abel summation'), svgText());
+      assert(svgText().includes("Lagrange's theorem") && svgText().includes('A $5 bound'), svgText());
+      assert($$('.pm-tex').every(node => node.querySelector('.arithmatex')), 'only titles with formulas are HTML');
+      assert(asked.includes(layer), 'the layer is handed to MathJax');
+      // Out of view the title leaves the stage; back in view the same node returns without another pass.
+      for (let i = 0; i < 12; i++) { emit(canvas, 'keydown', {key: '-'}); await wait(5); }
+      await wait(20);
+      assert(!card.parentNode, 'zoomed out, the card title is gone');
+      card.appendChild(document.createElement('mjx-container'));
+      const passes = asked.length;
+      await show();
+      assert.strictEqual(card.parentNode, layer);
+      assert.strictEqual(asked.filter(root => root === layer).length, asked.slice(0, passes).filter(root => root === layer).length);
+    """, library)
+
+
+# The map in the book: the book's own page and explorer, with the site's map script loaded into its stage. Every element
+# is 1200 by 800 pixels, and the map's reads are recorded with the options they were sent with. jsdom loads no
+# stylesheet, which the map waits for: styleMap() reports its load.
+_IN_BOOK = (
+    "window.Element.prototype.getBoundingClientRect = () => new window.DOMRect(0, 0, 1200, 800);"
+    " var reads = []; net.route = (href, init) => { if (href.includes('/map/data/')) reads.push(init); };"
+    " var styleMap = async () => { $$('link[rel=\"stylesheet\"]').find(link => link.href.endsWith('/project-map.css'))"
+    ".dispatchEvent(new window.Event('load')); await tick(300); };"
+)
+
+
+@pytest.fixture(scope="module")
+def example_site(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    project = tmp_path_factory.mktemp("example") / "project"
+    shutil.copytree(_EXAMPLE, project, ignore=shutil.ignore_patterns(".lake", "site", "site-src"))
+    return build_site(project)
+
+
+def test_in_the_book_the_map_reads_through_the_router_and_a_pick_moves_the_books_address(example_site: Path) -> None:
+    """The book owns the address and history: the map follows data-map-start and asks for a pick with an
+    autoform-map-select event; its files come through the book's router (docs/explorer-design.md)."""
+    run_book(example_site, "roadmap/infimum-loss/", r"""
+      await styleMap();
+      const map = host().querySelector('.bp-dag-stage > .bp-whole-map');
+      assert(map && map.dataset.pmReady, "the map mounts in the book's stage");
+      assert(!host().querySelector('.bp-dag-map-loading, .bp-dag-map-unavailable'), 'its loading note goes once it shows');
+      assert(reads.length && reads.every(init => init && init.credentials === 'same-origin' && init.signal), 'read by the router');
+      assert.equal(host().dataset.mapStart, 'infimum-loss');
+      // A pick on the map: the book opens the statement, as a new history entry, and the map follows it.
+      const id = 'infimum-loss/theorems/supervision-recovery', entries = window.history.length;
+      emit(map.querySelector(`.pm-result[data-result="${id}"] rect`), 'pointerdown', {button: 0, pointerId: 1});
+      emit(map.querySelector(`.pm-result[data-result="${id}"] rect`), 'pointerup', {button: 0, pointerId: 1}); await tick(500);
+      assert.equal(location.hash, '#theorems-supervision-recovery');
+      assert.equal(window.history.length, entries + 1);
+      assert.equal($('.bp-reading-current').getAttribute('data-autoform-node-id'), id);
+      assert.equal(host().dataset.mapStart, id); assert(host().classList.contains('bp-dag-has-selection'));
+      await back();
+      assert.equal(location.hash, ''); assert.equal(host().dataset.mapStart, 'infimum-loss');
+    """, map="load", before=_IN_BOOK)
+
+
+def test_the_page_names_the_maps_parts_down_to_it_so_a_statement_shows_without_the_search_file(example_site: Path) -> None:
+    run_book(example_site, "roadmap/infimum-loss/", r"""
+      await styleMap();
+      const id = 'infimum-loss/theorems/supervision-recovery';
+      assert.equal(host().dataset.mapStart, id);
+      assert(host().querySelector(`.bp-whole-map .pm-result.pm-selected[data-result="${id}"]`), 'the map selects the statement');
+      const files = JSON.parse(host().getAttribute('data-map-path')).map(([, file]) => 'dependencies/map/data/parts/' + file);
+      assert(files.length && files.every(file => net.log.includes(file)), net.log.join());
+      assert(!net.log.some(file => file.endsWith('/search.json')), net.log.join());
+    """, hash="#theorems-supervision-recovery", map="load", before=_IN_BOOK)
+
+
+def test_the_books_status_filter_dims_the_other_statuses_on_the_map(example_site: Path) -> None:
+    run_book(example_site, "roadmap/infimum-loss/", r"""
+      await styleMap();
+      const map = host().querySelector('.bp-whole-map'), cards = () => $$('.pm-result', map);
+      assert.equal(host().dataset.mapStatuses, undefined); assert.equal(cards().filter(card => card.matches('.pm-dimmed')).length, 0);
+      const proved = $$('.bp-dag-filters input[type=checkbox]').find(input => input.value === 'fully_proved');
+      proved.checked = false; emit(proved, 'change'); await tick(300);
+      assert.equal(host().dataset.mapStatuses, 'can_state planned');
+      const dimmed = cards().filter(card => card.matches('.pm-dimmed')).map(card => card.getAttribute('aria-label'));
+      assert(dimmed.length && dimmed.every(label => label.endsWith(', fully proved')), dimmed.join('; '));
+      assert(cards().filter(card => !card.matches('.pm-dimmed')).every(card => !card.getAttribute('aria-label').endsWith('fully proved')));
+    """, map="load", before=_IN_BOOK)

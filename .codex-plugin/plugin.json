@@ -1,0 +1,30 @@
+{
+  "name": "autoform",
+  "version": "0.7.0+codex.20261111060500",
+  "description": "Set up Lean repositories, build and formalize source-grounded Markdown roadmaps, and support review.",
+  "author": {
+    "name": "Vivien Cabannes"
+  },
+  "license": "MIT",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "AutoformBot",
+    "shortDescription": "Lean formalization workflows",
+    "longDescription": "Autoform separates repository setup, source-grounded roadmap construction, Markdown-native Lean formalization, and review; the Obsidian-compatible vault remains the shared source of truth and publishes through GitHub Pages.",
+    "developerName": "Vivien Cabannes",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Set up this Lean repository with an Autoform vault, verification CI, and GitHub Pages without planning the mathematics.",
+      "Build and validate a source-grounded Autoform roadmap, using a persistent Goal when available.",
+      "Formalize the ready Markdown roadmap frontier in Lean and record only verified progress."
+    ],
+    "brandColor": "#2563EB",
+    "composerIcon": "./assets/autoform-small.svg",
+    "logo": "./assets/autoform.svg"
+  }
+}
